@@ -339,8 +339,11 @@ body {
     <button class="linkbtn" id="clearDone" type="button" hidden>Clear finished</button>
   </section>
 
+  <audio id="alarm" preload="auto" playsinline></audio>
+
   <footer class="foot">
     <p class="credit">© Study With Me</p>
+    <p class="note">The whistle plays from a silent audio track, so it still fires when the screen is locked. While a session runs it can pause music in other apps.</p>
   </footer>
 </main>
 <script>
@@ -552,23 +555,6 @@ function loadState() {
   if (typeof merged.remaining !== 'number' || merged.remaining < 0) merged.remaining = durationOf(merged.phase);
   if (merged.remaining > durationOf(merged.phase)) merged.remaining = durationOf(merged.phase);
 
-  // A session that ended while the app was closed finishes quietly.
-  if (merged.running && merged.endsAt && merged.endsAt <= Date.now()) {
-    if (merged.phase === 'focus') {
-      merged.phase = 'break';
-      merged.running = false;
-      merged.remaining = BREAK_MS;
-      merged.endsAt = 0;
-      merged.sessions = (merged.sessions || 0) + 1;
-      merged.closedOut = 'focus';
-    } else {
-      merged.phase = 'focus';
-      merged.running = false;
-      merged.remaining = FOCUS_MS;
-      merged.endsAt = 0;
-      merged.closedOut = 'break';
-    }
-  }
   return merged;
 }
 
@@ -669,24 +655,32 @@ function playBlasts(list) {
   list.forEach((spec) => blast(engine, t0 + spec.at, spec));
 }
 
+/* One source of truth per moment: the live Web Audio whistle and the whistle
+   baked into the silent track both read these patterns. */
+const START_BLASTS = [{ at: 0, duration: 0.42, freq: 2320 }];
+const FOCUS_BLASTS = [
+  { at: 0, duration: 0.26, freq: 2240 },
+  { at: 0.36, duration: 0.26, freq: 2240 },
+  { at: 0.78, duration: 0.75, freq: 2400, trill: true },
+];
+// The end of the break is the same phrase a whole tone higher, so the two
+// moments are the same voice but clearly different.
+const BREAK_BLASTS = [
+  { at: 0, duration: 0.26, freq: 2500 },
+  { at: 0.36, duration: 0.26, freq: 2500 },
+  { at: 0.78, duration: 0.75, freq: 2680, trill: true },
+];
+
 function playStart() {
-  playBlasts([{ at: 0, duration: 0.42, freq: 2320 }]);
+  playBlasts(START_BLASTS);
 }
 
 function playEndOfFocus() {
-  playBlasts([
-    { at: 0, duration: 1.7, freq: 2180, trill: true },
-    { at: 2.2, duration: 0.24, freq: 2440 },
-    { at: 2.58, duration: 0.24, freq: 2440 },
-  ]);
+  playBlasts(FOCUS_BLASTS);
 }
 
 function playEndOfBreak() {
-  playBlasts([
-    { at: 0, duration: 0.26, freq: 2240 },
-    { at: 0.36, duration: 0.26, freq: 2240 },
-    { at: 0.78, duration: 0.75, freq: 2400, trill: true },
-  ]);
+  playBlasts(BREAK_BLASTS);
 }
 
 function buzz(pattern) {
@@ -696,6 +690,135 @@ function buzz(pattern) {
     /* not supported */
   }
 }
+
+/* ---------- the whistle that survives a locked screen ----------
+   A phone locks, the page gets frozen, and no JavaScript runs: a Web Audio
+   tone scheduled by a timer never sounds. Media playback is the one thing the
+   phone keeps alive with the screen off, so the whistle is baked into the end
+   of a silent track and played by the <audio> element itself. The track is as
+   long as the phase, so the whistle lands at the right second whether or not
+   the page is awake. ---------- */
+
+const ALARM_RATE = 8000;
+
+function putAscii(bytes, at, text) {
+  for (let i = 0; i < text.length; i += 1) bytes[at + i] = text.charCodeAt(i);
+}
+
+function mixBlast(tail, spec) {
+  const len = Math.round(spec.duration * ALARM_RATE);
+  const start = Math.round(spec.at * ALARM_RATE);
+  const peak = 0.62;
+  const attack = 0.012;
+  const release = Math.min(0.14, spec.duration * 0.45);
+  for (let i = 0; i < len; i += 1) {
+    const idx = start + i;
+    if (idx < 0 || idx >= tail.length) continue;
+    const t = i / ALARM_RATE;
+    const freq = spec.trill ? spec.freq * (1 + 0.032 * Math.sin(2 * Math.PI * 27 * t)) : spec.freq;
+    let env = 1;
+    if (t < attack) env = t / attack;
+    else if (t > spec.duration - release) env = Math.max(0, (spec.duration - t) / release);
+    tail[idx] += Math.sin(2 * Math.PI * freq * t) * peak * env;
+  }
+}
+
+function buildAlarmBlob(seconds, phase) {
+  const body = Math.max(2, Math.ceil(seconds));
+  const blasts = phase === 'break' ? BREAK_BLASTS : FOCUS_BLASTS;
+  let last = 0;
+  blasts.forEach((b) => { last = Math.max(last, b.at + b.duration); });
+  // The track runs to the end of the phase, then carries the whistle.
+  const tailLen = Math.round((last + 0.3) * ALARM_RATE);
+  const tailStart = body * ALARM_RATE;
+  const n = tailStart + tailLen;
+
+  const bytes = new Uint8Array(44 + n);
+  const view = new DataView(bytes.buffer);
+  putAscii(bytes, 0, 'RIFF');
+  view.setUint32(4, 36 + n, true);
+  putAscii(bytes, 8, 'WAVE');
+  putAscii(bytes, 12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, ALARM_RATE, true);
+  view.setUint32(28, ALARM_RATE, true);
+  view.setUint16(32, 1, true);
+  view.setUint16(34, 8, true);
+  putAscii(bytes, 36, 'data');
+  view.setUint32(40, n, true);
+
+  const data = bytes.subarray(44);
+  // A very quiet 30 Hz hum keeps the audio stream open and the page awake.
+  const hum = new Uint8Array(Math.min(ALARM_RATE, n));
+  for (let i = 0; i < hum.length; i += 1) {
+    hum[i] = 128 + Math.round(2 * Math.sin((2 * Math.PI * 30 * i) / ALARM_RATE));
+  }
+  data.set(hum, 0);
+  for (let off = hum.length; off < n; off += hum.length) {
+    data.copyWithin(off, 0, Math.min(hum.length, n - off));
+  }
+
+  const tail = new Float32Array(tailLen);
+  blasts.forEach((spec) => mixBlast(tail, spec));
+  for (let i = 0; i < tailLen; i += 1) {
+    const v = Math.max(-1, Math.min(1, tail[i]));
+    data[tailStart + i] = Math.max(0, Math.min(255, Math.round(128 + v * 127)));
+  }
+
+  return new Blob([bytes], { type: 'audio/wav' });
+}
+
+const alarmEl = document.getElementById('alarm');
+let alarmUrl = '';
+let alarmPlaying = false;
+
+function armAlarm(msLeft, phase) {
+  disarmAlarm();
+  if (state.muted) return;
+  try {
+    alarmUrl = URL.createObjectURL(buildAlarmBlob(msLeft / 1000, phase));
+    alarmEl.src = alarmUrl;
+    const started = alarmEl.play();
+    if (started && typeof started.then === 'function') {
+      started.then(() => { alarmPlaying = true; }).catch(() => { alarmPlaying = false; });
+    } else {
+      alarmPlaying = true;
+    }
+  } catch (err) {
+    alarmPlaying = false;
+  }
+}
+
+function disarmAlarm() {
+  alarmPlaying = false;
+  try { alarmEl.pause(); } catch (err) { /* ignore */ }
+  try { alarmEl.removeAttribute('src'); alarmEl.load(); } catch (err) { /* ignore */ }
+  if (alarmUrl) {
+    try { URL.revokeObjectURL(alarmUrl); } catch (err) { /* ignore */ }
+    alarmUrl = '';
+  }
+}
+
+function alarmWillWhistle() {
+  return alarmPlaying && !state.muted && !alarmEl.paused && !alarmEl.ended;
+}
+
+function ensureAlarm() {
+  if (!state.running || state.muted) { disarmAlarm(); return; }
+  const left = state.endsAt - Date.now();
+  if (left <= 0) { disarmAlarm(); return; }
+  if (alarmPlaying && !alarmEl.paused && !alarmEl.ended) return;
+  armAlarm(left, state.phase);
+}
+
+alarmEl.addEventListener('ended', () => {
+  alarmPlaying = false;
+  if (state.running && remainingMs() <= 0) finishPhase({ skipWhistle: true });
+});
+
+alarmEl.addEventListener('error', () => { alarmPlaying = false; });
 
 /* ---------- rendering ---------- */
 
@@ -869,7 +992,7 @@ function startTimer() {
   if (fresh && state.phase === 'focus') {
     playStart();
     buzz(60);
-    setStatus('Focus started. A whistle will mark the end of the 30 minutes.');
+    setStatus('Focus started. The whistle still fires when the screen is locked.');
   } else if (fresh) {
     playStart();
     setStatus('Break started.');
@@ -877,8 +1000,10 @@ function startTimer() {
     setStatus(state.phase === 'focus' ? 'Back to focus.' : 'Back to the break.');
   }
   keepAwake(true);
+  armAlarm(state.endsAt - Date.now(), state.phase);
   save();
   renderTimer();
+  updateMediaSession();
 }
 
 function pauseTimer() {
@@ -887,8 +1012,10 @@ function pauseTimer() {
   state.endsAt = 0;
   setStatus('Paused. Your time is saved.');
   keepAwake(false);
+  disarmAlarm();
   save();
   renderTimer();
+  updateMediaSession();
 }
 
 function resetTimer() {
@@ -897,12 +1024,15 @@ function resetTimer() {
   state.remaining = durationOf(state.phase);
   setStatus(state.phase === 'focus' ? 'Timer reset to 30:00.' : 'Timer reset to 05:00.');
   keepAwake(false);
+  disarmAlarm();
   save();
   renderTimer();
+  updateMediaSession();
 }
 
 function skipPhase() {
   const wasFocus = state.phase === 'focus';
+  disarmAlarm();
   if (wasFocus) {
     state.phase = 'break';
     state.running = false;
@@ -919,26 +1049,30 @@ function skipPhase() {
   keepAwake(false);
   save();
   renderTimer();
+  updateMediaSession();
 }
 
-function finishPhase() {
+function finishPhase(opts) {
+  const skipWhistle = Boolean(opts && opts.skipWhistle);
   const finishedFocus = state.phase === 'focus';
+  disarmAlarm();
   if (finishedFocus) {
     state.sessions = (state.sessions || 0) + 1;
     state.phase = 'break';
     state.running = true;
     state.remaining = BREAK_MS;
     state.endsAt = Date.now() + BREAK_MS;
-    playEndOfFocus();
+    if (!skipWhistle) playEndOfFocus();
     buzz([380, 120, 380]);
     setStatus('30 minutes done. Break for 5 minutes.');
     if (document.hidden) notify('Break time', '30 minutes of focus done. Your 5-minute break has started.');
+    armAlarm(BREAK_MS, 'break');
   } else {
     state.phase = 'focus';
     state.running = false;
     state.remaining = FOCUS_MS;
     state.endsAt = 0;
-    playEndOfBreak();
+    if (!skipWhistle) playEndOfBreak();
     buzz([220, 100, 220]);
     setStatus("Break over. Start the next session when you're ready.");
     if (document.hidden) notify('Back to study', 'Your 5-minute break is over.');
@@ -946,16 +1080,77 @@ function finishPhase() {
   }
   save();
   renderTimer();
+  updateMediaSession();
 }
 
 function tick() {
   if (state.running) {
     if (remainingMs() <= 0) {
-      finishPhase();
+      // The track carries the whistle itself when it is still playing.
+      finishPhase({ skipWhistle: alarmWillWhistle() });
     } else {
       renderTimer();
     }
   }
+}
+
+/* ---------- coming back from a locked screen ---------- */
+
+function catchUp() {
+  if (!state.running || !state.endsAt) return null;
+  const now = Date.now();
+  if (state.endsAt > now) return null;
+  const endedPhase = state.phase;
+  const endedAt = state.endsAt;
+  let breakRunning = false;
+
+  if (endedPhase === 'focus') {
+    state.sessions = (state.sessions || 0) + 1;
+    const breakEnd = endedAt + BREAK_MS;
+    if (breakEnd > now) {
+      // The break really did start when the 30 minutes ran out.
+      state.phase = 'break';
+      state.endsAt = breakEnd;
+      state.remaining = breakEnd - now;
+      breakRunning = true;
+    } else {
+      state.phase = 'focus';
+      state.running = false;
+      state.endsAt = 0;
+      state.remaining = FOCUS_MS;
+    }
+  } else {
+    state.phase = 'focus';
+    state.running = false;
+    state.endsAt = 0;
+    state.remaining = FOCUS_MS;
+  }
+
+  save();
+  return { endedPhase, endedAt, breakRunning };
+}
+
+function onReturn(result) {
+  if (!result) {
+    if (state.running) {
+      keepAwake(true);
+      ensureAlarm();
+      renderTimer();
+    }
+    return;
+  }
+  if (result.breakRunning) {
+    setStatus('The 30 minutes finished while you were away. Your break is running.');
+  } else if (result.endedPhase === 'focus') {
+    setStatus('The 30 minutes and the break both finished while you were away. Ready for the next session.');
+  } else {
+    setStatus('The break finished while you were away. Ready for the next session.');
+  }
+  buzz([220, 80, 220]);
+  if (state.running) armAlarm(Math.max(1000, state.endsAt - Date.now()), state.phase);
+  else disarmAlarm();
+  renderTimer();
+  updateMediaSession();
 }
 
 /* ---------- wake lock ---------- */
@@ -983,16 +1178,63 @@ async function keepAwake(on) {
 function notify(title, body) {
   try {
     if (!('Notification' in window) || Notification.permission !== 'granted') return;
-    if (!('serviceWorker' in navigator)) return;
-    navigator.serviceWorker.ready.then((reg) => {
-      reg.showNotification(title, {
-        body,
-        icon: './icon-192.png',
-        badge: './icon-192.png',
-        tag: 'study-with-me',
-        renotify: true,
-      });
-    }).catch(() => {});
+    const options = {
+      body,
+      icon: './icon-192.png',
+      badge: './icon-192.png',
+      tag: 'study-with-me',
+      renotify: true,
+      requireInteraction: true,
+      vibrate: [380, 120, 380],
+    };
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.ready
+        .then((reg) => reg.showNotification(title, options))
+        .catch(() => {});
+      return;
+    }
+    const note = new Notification(title, options);
+    window.setTimeout(() => { try { note.close(); } catch (err) { /* ignore */ } }, 60000);
+  } catch (err) {
+    /* ignore */
+  }
+}
+
+/* ---------- lock-screen card ---------- */
+
+function updateMediaSession() {
+  try {
+    if (!('mediaSession' in navigator) || typeof window.MediaMetadata !== 'function') return;
+    if (!state.running) {
+      navigator.mediaSession.metadata = null;
+      navigator.mediaSession.playbackState = 'none';
+      return;
+    }
+    let ends = '';
+    if (state.endsAt) {
+      try {
+        ends = `ends ${new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: TIME_ZONE }).format(new Date(state.endsAt))}`;
+      } catch (err) {
+        ends = '';
+      }
+    }
+    navigator.mediaSession.metadata = new window.MediaMetadata({
+      title: `Study With Me · ${state.phase === 'focus' ? 'Focus' : 'Break'}`,
+      artist: ends,
+      album: currentTechnique().name,
+      artwork: [{ src: './icon-192.png', sizes: '192x192', type: 'image/png' }],
+    });
+    navigator.mediaSession.playbackState = 'playing';
+  } catch (err) {
+    /* ignore */
+  }
+}
+
+function setupMediaSession() {
+  if (!('mediaSession' in navigator)) return;
+  try {
+    navigator.mediaSession.setActionHandler('play', () => { if (!state.running) startTimer(); });
+    navigator.mediaSession.setActionHandler('pause', () => { if (state.running) pauseTimer(); });
   } catch (err) {
     /* ignore */
   }
@@ -1038,6 +1280,8 @@ el.skipBtn.addEventListener('click', skipPhase);
 el.soundBtn.addEventListener('click', () => {
   state.muted = !state.muted;
   primeAudio();
+  if (state.muted) disarmAlarm();
+  else if (state.running) ensureAlarm();
   save();
   renderTimer();
   setStatus(state.muted ? 'Whistles are off.' : 'Whistles are on.');
@@ -1071,12 +1315,17 @@ el.clearDone.addEventListener('click', () => {
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && state.running) {
-    keepAwake(true);
-    if (remainingMs() <= 0) finishPhase();
-    else renderTimer();
-  }
+  if (document.hidden) return;
+  audioEngine();
+  const result = catchUp();
+  if (result) onReturn(result);
+  else onReturn(null);
 });
+
+document.addEventListener('pointerdown', () => {
+  primeAudio();
+  if (state.running) ensureAlarm();
+}, { once: true, passive: true });
 
 /* ---------- boot ---------- */
 
@@ -1085,19 +1334,22 @@ function boot() {
   buildTechniqueChoices();
   renderTechnique();
   renderTasks();
+  const caught = catchUp();
   renderTimer();
+  setupMediaSession();
+  updateMediaSession();
 
-  if (state.closedOut === 'focus') {
-    setStatus('The 30 minutes finished while the app was closed. Start the break when you are ready.');
-    delete state.closedOut;
-    save();
-  } else if (state.closedOut === 'break') {
-    setStatus('The break finished while the app was closed. Ready for the next session.');
-    delete state.closedOut;
-    save();
+  if (caught) {
+    if (caught.breakRunning) {
+      setStatus('The 30 minutes finished while the app was closed. Your break is running.');
+    } else if (caught.endedPhase === 'focus') {
+      setStatus('The 30 minutes and the break both finished while the app was closed. Ready for the next session.');
+    } else {
+      setStatus('The break finished while the app was closed. Ready for the next session.');
+    }
   } else if (state.running) {
     setStatus(state.phase === 'focus'
-      ? 'Focus running. A long whistle marks the end of the 30 minutes.'
+      ? 'Focus running. The whistle still fires when the screen is locked.'
       : 'Break running. A whistle brings you back to study.');
   } else if (state.remaining < durationOf(state.phase)) {
     setStatus(`Paused at ${formatClock(state.remaining)}. Resume when you are ready.`);
